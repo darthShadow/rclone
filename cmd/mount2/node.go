@@ -263,6 +263,20 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fh fusefs.FileHandle, fu
 	if errno != 0 {
 		return nil, 0, errno
 	}
+	// The kernel's cached attributes can predate an outside replacement of
+	// the file. Reread them and invalidate the kernel's copy before the
+	// OPEN reply so the next GETATTR sees the new size. An offset of -1
+	// drops the attributes only, not the cached pages. Neither step
+	// fails the open.
+	if int(flags)&syscall.O_ACCMODE == syscall.O_RDONLY {
+		if refresher, ok := vfsNode.DirEntry().(fs.ObjectRefresher); ok {
+			if err := refresher.Refresh(ctx); err != nil {
+				fs.Debugf(n, "Open: refresh failed: %v", err)
+			} else if notifyErrno := n.NotifyContent(-1, 0); notifyErrno != 0 && notifyErrno != syscall.ENOSYS && notifyErrno != syscall.ENOENT {
+				fs.Debugf(n, "Open: NotifyContent: errno=%v", notifyErrno)
+			}
+		}
+	}
 	handle, err := vfsNode.Open(int(flags))
 	if err != nil {
 		return nil, 0, translateError(err)

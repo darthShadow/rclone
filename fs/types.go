@@ -241,6 +241,15 @@ type Fder interface {
 	Fd(ctx context.Context, flags int) (uintptr, error)
 }
 
+// ObjectRefresher is an optional interface for Object
+type ObjectRefresher interface {
+	// Refresh rereads the object's metadata from the backend in place
+	//
+	// On error the object's metadata is unchanged. It should return
+	// fs.ErrorNotImplemented if it can't refresh the object.
+	Refresh(ctx context.Context) error
+}
+
 // Stater is an optional interface for Directory
 type Stater interface {
 	// Stat returns the DirEntry for the given leaf

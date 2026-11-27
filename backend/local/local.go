@@ -1768,6 +1768,14 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	if err != nil {
 		return
 	}
+	// The path can be replaced after the lstat above, so take the size
+	// and modification time from the file just opened.
+	info, err := fd.Stat()
+	if err != nil {
+		_ = fd.Close()
+		return nil, err
+	}
+	o.setMetadata(info)
 	wrappedFd := readers.NewLimitedReadCloser(fd, limit)
 	if offset != 0 {
 		// seek the object
@@ -2079,13 +2087,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
-	// All successful so update the hashes
-	if hasher != nil {
-		o.fs.objectMetaMu.Lock()
-		o.hashes = hasher.Sums()
-		o.fs.objectMetaMu.Unlock()
-	}
-
 	// From this point on, the file exists. Ensure directory sync happens
 	// even if subsequent operations fail, so other clients can see the file.
 	defer func() {
@@ -2095,7 +2096,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}()
 
 	// Set the mtime
-	err = o.SetModTime(ctx, src.ModTime(ctx))
+	modTime := src.ModTime(ctx)
+	err = o.SetModTime(ctx, modTime)
 	if err != nil {
 		return err
 	}
@@ -2111,7 +2113,24 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	// ReRead info now that we have finished
-	return o.lstatWithContext(ctx)
+	err = o.lstatWithContext(ctx)
+	if err != nil {
+		return err
+	}
+
+	// All successful so update the hashes. This comes after the
+	// metadata is read so that setMetadata doesn't forget them. Cache
+	// them only if the file still has the size written and the
+	// modification time set above, otherwise it was replaced and Hash
+	// must read it.
+	if hasher != nil {
+		o.fs.objectMetaMu.Lock()
+		if o.size == hasher.Size() && o.modTime.Equal(modTime) {
+			o.hashes = hasher.Sums()
+		}
+		o.fs.objectMetaMu.Unlock()
+	}
+	return nil
 }
 
 var sparseWarning sync.Once
@@ -2221,14 +2240,42 @@ func (o *Object) setMetadataNoLock(info os.FileInfo) {
 }
 
 // setMetadata sets the file info from the os.FileInfo passed in
+//
+// It forgets the cached hashes when the size or modification time changes.
 func (o *Object) setMetadata(info os.FileInfo) {
 	// if not checking updated then don't update the stat
 	if o.fs.opt.NoCheckUpdated && !o.modTime.IsZero() {
 		return
 	}
 	o.fs.objectMetaMu.Lock()
+	oldSize, oldModTime := o.size, o.modTime
 	o.setMetadataNoLock(info)
+	if o.size != oldSize || !o.modTime.Equal(oldModTime) {
+		o.hashes = nil
+	}
 	o.fs.objectMetaMu.Unlock()
+}
+
+// Refresh rereads the object's metadata from the file system in place
+//
+// It returns fs.ErrorIsDir or fs.ErrorNotAFile, leaving the metadata
+// unchanged, if the path no longer holds the kind of file it did.
+func (o *Object) Refresh(ctx context.Context) error {
+	info, err := o.fs.getStatScheduler().SubmitOne(ctx, o.path, !o.fs.opt.FollowSymlinks)
+	if err != nil {
+		return err
+	}
+	o.fs.objectMetaMu.RLock()
+	oldType := o.mode.Type()
+	o.fs.objectMetaMu.RUnlock()
+	if info.Mode().Type() != oldType {
+		if info.IsDir() {
+			return fs.ErrorIsDir
+		}
+		return fs.ErrorNotAFile
+	}
+	o.setMetadata(info)
+	return nil
 }
 
 // clearHashCache wipes any cached hashes for the object
@@ -2406,6 +2453,7 @@ var (
 	_ fs.MkdirMetadataer = &Fs{}
 	_ fs.Stater          = &Fs{}
 	_ fs.Object          = &Object{}
+	_ fs.ObjectRefresher = &Object{}
 	_ fs.Metadataer      = &Object{}
 	_ fs.SetMetadataer   = &Object{}
 	_ fs.Directory       = &Directory{}

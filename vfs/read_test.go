@@ -1,12 +1,19 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
+	_ "github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -229,4 +236,96 @@ func TestReadFileHandleRelease(t *testing.T) {
 	err = fh.Release()
 	assert.NoError(t, err)
 	assert.True(t, fh.closed)
+}
+
+// TestReadFileHandleResyncAfterReplace checks that a handle opened after
+// the file was replaced outside the VFS, with the old size still in the
+// directory listing, reads the replacement in full.
+func TestReadFileHandleResyncAfterReplace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oldSize  int
+		newSize  int
+		bufSize  int
+		off      int64
+		wantN    int
+		exactEOF bool // err must be io.EOF, otherwise nil or io.EOF
+	}{
+		{name: "shrink", oldSize: 4000, newSize: 3000, bufSize: 4096, off: 0, wantN: 3000, exactEOF: true},
+		{name: "growth from old size", oldSize: 3000, newSize: 5000, bufSize: 2000, off: 3000, wantN: 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := fs.AddConfig(context.Background())
+			cfg.LowLevelRetries = 0
+			root := t.TempDir()
+			name := filepath.Join(root, "file")
+			require.NoError(t, os.WriteFile(name, bytes.Repeat([]byte("a"), tc.oldSize), 0600))
+			f, err := fs.NewFs(ctx, root)
+			require.NoError(t, err)
+			opt := vfscommon.Opt
+			opt.NoChecksum = true
+			opt.ReadWait = 0
+			v := New(ctx, f, &opt)
+			t.Cleanup(v.Shutdown)
+
+			// List the directory so the old size is cached
+			dir, err := v.Root()
+			require.NoError(t, err)
+			_, err = dir.ReadDirAll()
+			require.NoError(t, err)
+
+			// Replace the file by renaming a new one over it
+			replacement := filepath.Join(root, "replacement")
+			require.NoError(t, os.WriteFile(replacement, bytes.Repeat([]byte("b"), tc.newSize), 0600))
+			require.NoError(t, os.Rename(replacement, name))
+
+			h, err := v.OpenFile("file", os.O_RDONLY, 0)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, h.Close()) }()
+			buf := make([]byte, tc.bufSize)
+			n, err := h.ReadAt(buf, tc.off)
+			assert.Equal(t, tc.wantN, n)
+			assert.Equal(t, bytes.Repeat([]byte("b"), tc.wantN), buf[:n])
+			if tc.exactEOF {
+				assert.Equal(t, io.EOF, err)
+			} else if err != nil {
+				assert.Equal(t, io.EOF, err)
+			}
+		})
+	}
+}
+
+// shortOpenObject reports a size larger than the content its Open delivers
+type shortOpenObject struct {
+	*mockobject.ContentMockObject
+	size int64
+}
+
+// Size returns the size the object claims
+func (o *shortOpenObject) Size() int64 { return o.size }
+
+// TestReadFileHandleShortTransferErrors checks that a backend delivering
+// fewer bytes than the size it reports ends the read in an error.
+func TestReadFileHandleShortTransferErrors(t *testing.T) {
+	ctx, cfg := fs.AddConfig(context.Background())
+	cfg.LowLevelRetries = 0
+	fMock, err := mockfs.NewFs(ctx, "test", "root", nil)
+	require.NoError(t, err)
+	mfs := fMock.(*mockfs.Fs)
+	content := mockobject.New("file").WithContent([]byte("0123456789"), mockobject.SeekModeRegular)
+	mfs.AddObject(&shortOpenObject{ContentMockObject: content, size: 16})
+
+	opt := vfscommon.Opt
+	opt.NoChecksum = true
+	opt.ReadWait = 0
+	v := New(ctx, mfs, &opt)
+	t.Cleanup(v.Shutdown)
+
+	h, err := v.OpenFile("file", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, h.Close()) }()
+	buf := make([]byte, 16)
+	_, err = h.ReadAt(buf, 0)
+	require.Error(t, err)
+	assert.NotEqual(t, io.EOF, err)
 }

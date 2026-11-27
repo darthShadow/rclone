@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/backend/union/upstream"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
@@ -162,4 +167,158 @@ func TestMoveCopy(t *testing.T) {
 			assert.Equal(t, fileMemory.Size, obj.Size())
 		})
 	})
+}
+
+// Test Refresh rereads the metadata of the upstream object the union
+// object was found on after an outside replacement
+func TestObjectRefreshForwards(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	dirs := MakeTestDirs(t, 2)
+	fsString := fmt.Sprintf(":union,upstreams='%s %s':", dirs[0], dirs[1])
+	f, err := fs.NewFs(ctx, fsString)
+	require.NoError(t, err)
+
+	// The file only exists on the second upstream
+	name := filepath.Join(dirs[1], "file.txt")
+	require.NoError(t, os.WriteFile(name, []byte("content"), 0666))
+	o, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), o.Size())
+
+	// Replace it by renaming a new file of another size over it
+	tmp := name + ".new"
+	require.NoError(t, os.WriteFile(tmp, []byte("longer content"), 0666))
+	require.NoError(t, os.Rename(tmp, name))
+
+	refresher, ok := o.(fs.ObjectRefresher)
+	require.True(t, ok)
+	require.NoError(t, refresher.Refresh(ctx))
+	assert.Equal(t, int64(14), o.Size())
+}
+
+// Test Refresh and the writeback in Open can run at the same time
+func TestObjectRefreshWritebackRace(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	dirs := MakeTestDirs(t, 2)
+	cacheDir, srcDir := dirs[0], dirs[1]
+	fsString := fmt.Sprintf(":union,upstreams='%s:writeback %s':", cacheDir, srcDir)
+	f, err := fs.NewFs(ctx, fsString)
+	require.NoError(t, err)
+
+	// The file only exists on the source upstream
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "file.txt"), []byte("content"), 0666))
+	o, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	refresher, ok := o.(fs.ObjectRefresher)
+	require.True(t, ok)
+	before := o.(*Object).Object
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var openErr, refreshErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		var in io.ReadCloser
+		in, openErr = o.Open(ctx)
+		if openErr == nil {
+			openErr = in.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		refreshErr = refresher.Refresh(ctx)
+	}()
+	close(start)
+	wg.Wait()
+	assert.NoError(t, openErr)
+	assert.NoError(t, refreshErr)
+	assert.NotSame(t, before, o.(*Object).Object, "Open's writeback did not replace the upstream object")
+}
+
+// blockingRefresher is an upstream object whose Refresh signals that it
+// has been entered, then blocks until release is closed
+type blockingRefresher struct {
+	fs.Object
+	entered chan struct{}
+	release chan struct{}
+}
+
+// Refresh blocks until release is closed
+func (o *blockingRefresher) Refresh(ctx context.Context) error {
+	close(o.entered)
+	<-o.release
+	return nil
+}
+
+// Test Refresh holds writebackMu while it refreshes the upstream object
+func TestObjectRefreshHoldsWritebackLock(t *testing.T) {
+	fake := &blockingRefresher{entered: make(chan struct{}), release: make(chan struct{})}
+	o := &Object{Object: &upstream.Object{Object: fake}}
+
+	done := make(chan error, 1)
+	go func() { done <- o.Refresh(context.Background()) }()
+	<-fake.entered
+	locked := !o.writebackMu.TryLock()
+	if !locked {
+		o.writebackMu.Unlock()
+	}
+	close(fake.release)
+	require.NoError(t, <-done)
+	assert.True(t, locked, "Refresh must hold writebackMu while it refreshes the upstream object")
+}
+
+// Test the replacement of the upstream object in Update waits for a
+// Refresh in progress
+func TestObjectUpdateWaitsForRefresh(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	dirs := MakeTestDirs(t, 2)
+	roDir, rwDir := dirs[0], dirs[1]
+	fsString := fmt.Sprintf(":union,upstreams='%s:ro %s':", roDir, rwDir)
+	f, err := fs.NewFs(ctx, fsString)
+	require.NoError(t, err)
+
+	// The file only exists on the read only upstream, so Update creates a
+	// new object on the other upstream and replaces the upstream object
+	require.NoError(t, os.WriteFile(filepath.Join(roDir, "file.txt"), []byte("content"), 0666))
+	obj, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	o := obj.(*Object)
+	fake := &blockingRefresher{Object: o.Object.Object, entered: make(chan struct{}), release: make(chan struct{})}
+	o.Object.Object = fake
+
+	refreshDone := make(chan error, 1)
+	go func() { refreshDone <- o.Refresh(ctx) }()
+	<-fake.entered
+
+	const contents = "longer content"
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(contents)), true, nil, f)
+	updateDone := make(chan error, 1)
+	go func() { updateDone <- o.Update(ctx, bytes.NewBufferString(contents), src) }()
+	var updateErr error
+	updatedEarly := false
+	select {
+	case updateErr = <-updateDone:
+		updatedEarly = true
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(fake.release)
+	require.NoError(t, <-refreshDone)
+	if !updatedEarly {
+		updateErr = <-updateDone
+	}
+	assert.False(t, updatedEarly, "Update replaced the upstream object while Refresh held writebackMu")
+	require.NoError(t, updateErr)
 }

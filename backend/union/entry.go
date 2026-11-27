@@ -48,6 +48,8 @@ type entry interface {
 
 // Update o with the contents of newO excluding the lock
 func (o *Object) update(newO *Object) {
+	o.writebackMu.Lock()
+	defer o.writebackMu.Unlock()
 	o.Object = newO.Object
 	o.fs = newO.fs
 	o.co = newO.co
@@ -242,6 +244,21 @@ func (o *Object) Fd(ctx context.Context, flags int) (uintptr, error) {
 	return do.Fd(ctx, flags)
 }
 
+// Refresh rereads the metadata of the upstream object this object was
+// found on, without looking at the other upstreams.
+//
+// It returns fs.ErrorNotImplemented if that object can't be refreshed.
+func (o *Object) Refresh(ctx context.Context) error {
+	// Hold the lock so Open's writeback doesn't swap o.Object meanwhile
+	o.writebackMu.Lock()
+	defer o.writebackMu.Unlock()
+	do, ok := o.Object.Object.(fs.ObjectRefresher)
+	if !ok {
+		return fs.ErrorNotImplemented
+	}
+	return do.Refresh(ctx)
+}
+
 // Size returns the size of the directory
 // It returns the sum of all candidates
 func (d *Directory) Size() (s int64) {
@@ -303,5 +320,6 @@ func (d *Directory) SetModTime(ctx context.Context, t time.Time) error {
 var (
 	_ fs.FullObject      = (*Object)(nil)
 	_ fs.EntryIdentifier = (*Object)(nil)
+	_ fs.ObjectRefresher = (*Object)(nil)
 	_ fs.FullDirectory   = (*Directory)(nil)
 )

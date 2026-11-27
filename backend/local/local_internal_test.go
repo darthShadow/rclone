@@ -3,6 +3,8 @@ package local
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +14,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +33,8 @@ import (
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/file"
 	"github.com/rclone/rclone/lib/readers"
+	"github.com/rclone/rclone/vfs"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1060,6 +1066,214 @@ func TestHashOnDelete(t *testing.T) {
 	// Test the hash returns an error
 	_, err = o.Hash(ctx, hash.MD5)
 	require.Error(t, err)
+}
+
+// Test the hash cached by Update survives the metadata rereads that follow the upload
+func TestUpdateKeepsUploadHashes(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	const filePath = "file.txt"
+	when := time.Now()
+	r.WriteFile(filePath, "x", when)
+	f := r.Flocal.(*Fs)
+
+	o, err := f.NewObject(ctx, filePath)
+	require.NoError(t, err)
+
+	const contents = "content"
+	b := bytes.NewBufferString(contents)
+	src := object.NewStaticObjectInfo(filePath, when.Add(time.Hour), int64(b.Len()), true, nil, f)
+	options := []fs.OpenOption{&fs.HashesOption{Hashes: hash.NewHashSet(hash.MD5)}}
+	require.NoError(t, o.Update(ctx, b, src, options...))
+
+	sum := md5.Sum([]byte(contents))
+	assert.Equal(t, hex.EncodeToString(sum[:]), o.(*Object).hashes[hash.MD5])
+}
+
+// Test the VFS reads the whole replacement when the file is renamed over
+// between Open's lstat and its open of the path
+func TestOpenSizeFromOpenedFile(t *testing.T) {
+	ctx, cfg := fs.AddConfig(context.Background())
+	cfg.LowLevelRetries = 0
+	f, root := newTestLocalFs(t)
+	path := filepath.Join(root, "file")
+	replacement := filepath.Join(root, "replacement")
+	oldData := strings.Repeat("a", 4000)
+	newData := strings.Repeat("b", 3000)
+	require.NoError(t, os.WriteFile(path, []byte(oldData), 0600))
+	require.NoError(t, os.WriteFile(replacement, []byte(newData), 0600))
+
+	// Rename the replacement over the file just after the next lstat of it
+	var renameOnStat atomic.Bool
+	f.getStatScheduler().lstatFn = func(name string) (os.FileInfo, error) {
+		info, err := os.Lstat(name)
+		if err == nil && name == path && renameOnStat.CompareAndSwap(true, false) {
+			err = os.Rename(replacement, path)
+		}
+		return info, err
+	}
+
+	opt := vfscommon.Opt
+	opt.NoChecksum = true
+	v := vfs.New(ctx, f, &opt)
+	t.Cleanup(v.Shutdown)
+	dir, err := v.Root()
+	require.NoError(t, err)
+	_, err = dir.ReadDirAll()
+	require.NoError(t, err)
+	h, err := v.OpenFile("file", os.O_RDONLY, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+	renameOnStat.Store(true)
+	buf := make([]byte, 4096)
+	n, err := h.ReadAt(buf, 0)
+	require.False(t, renameOnStat.Load(), "the first backend open must run lstat")
+	assert.Equal(t, newData, string(buf[:n]))
+	assert.Equal(t, io.EOF, err)
+}
+
+// metadataSource is a source object whose Metadata calls a function
+type metadataSource struct {
+	*object.StaticObjectInfo
+	metadata func() (fs.Metadata, error)
+}
+
+// Metadata calls the function
+func (s *metadataSource) Metadata(context.Context) (fs.Metadata, error) {
+	return s.metadata()
+}
+
+// Test Update doesn't overwrite the hash of a file renamed over the
+// destination while Update fetches the source's metadata
+func TestUpdateKeepsReplacementHash(t *testing.T) {
+	ctx, cfg := fs.AddConfig(context.Background())
+	cfg.Metadata = true
+	f, root := newTestLocalFs(t)
+	path := filepath.Join(root, "file")
+	replacement := filepath.Join(root, "replacement")
+	require.NoError(t, os.WriteFile(path, []byte("before"), 0600))
+	require.NoError(t, os.WriteFile(replacement, []byte("replacement"), 0600))
+	old, err := f.NewObject(ctx, "file")
+	require.NoError(t, err)
+	newFile, err := f.NewObject(ctx, "replacement")
+	require.NoError(t, err)
+	want, err := newFile.Hash(ctx, hash.MD5)
+	require.NoError(t, err)
+
+	const upload = "upload"
+	source := &metadataSource{
+		StaticObjectInfo: object.NewStaticObjectInfo("file", time.Now(), int64(len(upload)), true, nil, f),
+		metadata: func() (fs.Metadata, error) {
+			require.NoError(t, os.Rename(replacement, path))
+			got, err := old.Hash(ctx, hash.MD5)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "Hash must see the replacement during Update")
+			return nil, nil
+		},
+	}
+	require.NoError(t, old.Update(ctx, strings.NewReader(upload), source, &fs.HashesOption{Hashes: hash.NewHashSet(hash.MD5)}))
+	got, err := old.Hash(ctx, hash.MD5)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "Update must not overwrite the replacement's hash")
+}
+
+// Test Refresh rereads the metadata of an object replaced outside rclone
+func TestObjectRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(t *testing.T, path string)
+		wantErr error
+		want    int64
+	}{
+		{
+			name: "replaced",
+			replace: func(t *testing.T, path string) {
+				tmp := path + ".new"
+				require.NoError(t, os.WriteFile(tmp, []byte("123456789012"), 0666))
+				require.NoError(t, os.Rename(tmp, path))
+			},
+			want: 12,
+		},
+		{
+			name: "now a directory",
+			replace: func(t *testing.T, path string) {
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Mkdir(path, 0777))
+			},
+			wantErr: fs.ErrorIsDir,
+			want:    7,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := fstest.NewRun(t)
+			const filePath = "file.txt"
+			r.WriteFile(filePath, "content", time.Now())
+			f := r.Flocal.(*Fs)
+
+			o, err := f.NewObject(ctx, filePath)
+			require.NoError(t, err)
+			refresher, ok := o.(fs.ObjectRefresher)
+			require.True(t, ok)
+			require.Equal(t, int64(7), o.Size())
+
+			tc.replace(t, filepath.Join(f.root, filePath))
+
+			err = refresher.Refresh(ctx)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, o.Size())
+		})
+	}
+}
+
+// Test Hash doesn't return a cached hash after Open has reread the
+// metadata of a file replaced outside rclone
+func TestHashAfterOutsideReplace(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newContent string
+		newModTime time.Time // zero to keep the replacement's own
+	}{
+		{name: "size change", newContent: "longer content"},
+		{name: "same size, new modification time", newContent: "CONTENT", newModTime: time.Now().Add(time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := fstest.NewRun(t)
+			const filePath = "file.txt"
+			r.WriteFile(filePath, "content", time.Now())
+			f := r.Flocal.(*Fs)
+
+			o, err := f.NewObject(ctx, filePath)
+			require.NoError(t, err)
+			_, err = o.Hash(ctx, hash.MD5) // cache the hash
+			require.NoError(t, err)
+
+			// Replace the file by renaming a new one over it
+			full := filepath.Join(f.root, filePath)
+			tmp := full + ".new"
+			require.NoError(t, os.WriteFile(tmp, []byte(tc.newContent), 0666))
+			if !tc.newModTime.IsZero() {
+				require.NoError(t, os.Chtimes(tmp, tc.newModTime, tc.newModTime))
+			}
+			require.NoError(t, os.Rename(tmp, full))
+
+			// Open rereads the metadata without reading the file
+			in, err := o.Open(ctx)
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+
+			got, err := o.Hash(ctx, hash.MD5)
+			require.NoError(t, err)
+			sum := md5.Sum([]byte(tc.newContent))
+			assert.Equal(t, hex.EncodeToString(sum[:]), got)
+		})
+	}
 }
 
 func TestMetadata(t *testing.T) {

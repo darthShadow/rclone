@@ -80,6 +80,15 @@ func (fh *ReadFileHandle) openPending() (err error) {
 	if err != nil {
 		return err
 	}
+	// The listing's size can predate an outside replacement of the
+	// file. Take the size of the object just opened: a backend that
+	// stats the opened file reports the size of the bytes this handle
+	// reads, unless another open refreshes o between the open above
+	// and this read. Reopens keep this size, so a later replacement
+	// ends the read early or in an error and a fresh open recovers.
+	size := o.Size()
+	fh.size = nonNegative(size)
+	fh.sizeUnknown = size < 0
 	tr := accounting.GlobalStats().NewTransfer(o, nil)
 	fh.done = tr.Done
 	fh.r = tr.Account(fh.file.ctx, r).WithBuffer() // account the transfer
