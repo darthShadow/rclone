@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	fusefs "github.com/hanwen/go-fuse/v2/fs"
-	"github.com/hanwen/go-fuse/v2/fuse"
+	fusefs "github.com/hanwen/go-fuse/v3/fs"
+	"github.com/hanwen/go-fuse/v3/fuse"
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
@@ -228,31 +228,31 @@ type inodeNotifyCall struct {
 type recordingServerCallbacks struct {
 	mu          sync.Mutex
 	inodeCalls  []inodeNotifyCall
-	inodeStatus fuse.Status
+	inodeStatus syscall.Errno
 }
 
 var _ fusefs.ServerCallbacks = (*recordingServerCallbacks)(nil)
 
-func (*recordingServerCallbacks) DeleteNotify(uint64, uint64, string) fuse.Status {
+func (*recordingServerCallbacks) DeleteNotify(uint64, uint64, string) syscall.Errno {
 	return fuse.OK
 }
 
-func (*recordingServerCallbacks) EntryNotify(uint64, string) fuse.Status {
+func (*recordingServerCallbacks) EntryNotify(uint64, string) syscall.Errno {
 	return fuse.OK
 }
 
-func (c *recordingServerCallbacks) InodeNotify(node uint64, off, length int64) fuse.Status {
+func (c *recordingServerCallbacks) InodeNotify(node uint64, off, length int64) syscall.Errno {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.inodeCalls = append(c.inodeCalls, inodeNotifyCall{node: node, off: off, length: length})
 	return c.inodeStatus
 }
 
-func (*recordingServerCallbacks) InodeRetrieveCache(uint64, int64, []byte) (int, fuse.Status) {
+func (*recordingServerCallbacks) InodeRetrieveCache(uint64, int64, []byte) (int, syscall.Errno) {
 	return 0, fuse.OK
 }
 
-func (*recordingServerCallbacks) InodeNotifyStoreCache(uint64, int64, []byte) fuse.Status {
+func (*recordingServerCallbacks) InodeNotifyStoreCache(uint64, int64, []byte) syscall.Errno {
 	return fuse.OK
 }
 
@@ -268,7 +268,7 @@ func (c *recordingServerCallbacks) recordedInodeCalls() []inodeNotifyCall {
 	return append([]inodeNotifyCall(nil), c.inodeCalls...)
 }
 
-func (c *recordingServerCallbacks) setInodeStatus(status fuse.Status) {
+func (c *recordingServerCallbacks) setInodeStatus(status syscall.Errno) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.inodeStatus = status

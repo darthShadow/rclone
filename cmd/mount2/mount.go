@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	fusefs "github.com/hanwen/go-fuse/v2/fs"
-	"github.com/hanwen/go-fuse/v2/fuse"
+	fusefs "github.com/hanwen/go-fuse/v3/fs"
+	"github.com/hanwen/go-fuse/v3/fuse"
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs"
@@ -380,11 +380,15 @@ func mountOptions(fsys *FS, f fs.Fs, opt *mountlib.Options) (mountOpts *fuse.Mou
 }
 
 // notifySupport reports which kernel notifications this mount may use.
+//
+// The fs API has no call that reports which notifications the kernel accepts,
+// so this repeats the protocol minor versions that go-fuse uses to gate them:
+// FUSE_NOTIFY_INVAL_INODE in 7.12 and FUSE_NOTIFY_PRUNE in 7.45.
 func notifySupport(ks *fuse.InitIn, links bool) (prune, content bool) {
-	prune = ks.SupportsNotify(fuse.NOTIFY_PRUNE)
+	prune = ks.SupportsVersion(7, 45)
 	content = links &&
 		ks.Flags64()&fuse.CAP_CACHE_SYMLINKS != 0 &&
-		ks.SupportsNotify(fuse.NOTIFY_INVAL_INODE)
+		ks.SupportsVersion(7, 12)
 	return prune, content
 }
 
@@ -493,7 +497,9 @@ func mount(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error
 	go func() {
 		server.Serve()
 		unregister()
-		errs <- nil
+		// Err is nil after an unmount or Shutdown and holds the first
+		// fatal read error otherwise.
+		errs <- server.Err()
 	}()
 
 	fs.Debugf(f, "Waiting for the mount to start...")
